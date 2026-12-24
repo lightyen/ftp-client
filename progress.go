@@ -8,7 +8,6 @@ import (
 	"time"
 )
 
-// progressBar 提供執行緒安全的終端機即時進度條，並實作 io.Writer 可直接搭配 io.MultiWriter 使用。
 type progressBar struct {
 	totalFiles int64
 	totalBytes int64
@@ -26,18 +25,26 @@ func newProgressBar(totalFiles int, totalBytes int64) *progressBar {
 		startTime:  time.Now(),
 		stopCh:     make(chan struct{}),
 	}
-	pb.wg.Go(pb.run)
+	pb.wg.Go(func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				pb.render(false)
+			case <-pb.stopCh:
+				pb.render(true)
+				fmt.Println()
+				return
+			}
+		}
+	})
 	return pb
 }
 
-// Write 實作 io.Writer，供 io.MultiWriter 在串流寫檔時同步累計已下載位元組數。
 func (pb *progressBar) Write(p []byte) (int, error) {
 	pb.doneBytes.Add(int64(len(p)))
 	return len(p), nil
-}
-
-func (pb *progressBar) IncFile() {
-	pb.doneFiles.Add(1)
 }
 
 func (pb *progressBar) Stop() {
@@ -45,35 +52,15 @@ func (pb *progressBar) Stop() {
 	pb.wg.Wait()
 }
 
-func (pb *progressBar) run() {
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			pb.render(false)
-		case <-pb.stopCh:
-			pb.render(true)
-			fmt.Println()
-			return
-		}
-	}
-}
-
 func (pb *progressBar) render(final bool) {
-	doneB := pb.doneBytes.Load()
-	doneF := pb.doneFiles.Load()
+	doneB, doneF := pb.doneBytes.Load(), pb.doneFiles.Load()
 	displayTotal := max(pb.totalBytes, doneB)
 
-	var ratio float64
-	switch {
-	case displayTotal > 0:
+	ratio := 1.0
+	if displayTotal > 0 {
 		ratio = float64(doneB) / float64(displayTotal)
-	case pb.totalFiles > 0:
+	} else if pb.totalFiles > 0 {
 		ratio = float64(doneF) / float64(pb.totalFiles)
-	default:
-		ratio = 1
 	}
 	if ratio > 1 || (final && doneF == pb.totalFiles) {
 		ratio = 1
@@ -83,9 +70,8 @@ func (pb *progressBar) render(final bool) {
 	filled := min(int(ratio*barWidth), barWidth)
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 
-	elapsed := time.Since(pb.startTime).Seconds()
 	var speed float64
-	if elapsed > 0 {
+	if elapsed := time.Since(pb.startTime).Seconds(); elapsed > 0 {
 		speed = float64(doneB) / elapsed
 	}
 
@@ -93,17 +79,13 @@ func (pb *progressBar) render(final bool) {
 	if final && doneF == pb.totalFiles {
 		etaStr = "0s"
 	} else if speed > 0 && displayTotal > doneB {
-		eta := time.Duration(float64(displayTotal-doneB) / speed * float64(time.Second))
-		etaStr = eta.Round(time.Second).String()
+		etaStr = time.Duration(float64(displayTotal-doneB) / speed * float64(time.Second)).Round(time.Second).String()
 	}
 
 	fmt.Printf("\r[%s] %5.1f%% | %d/%d 檔 | %s / %s | %s/s | ETA %s\033[K",
-		bar,
-		ratio*100,
-		doneF, pb.totalFiles,
+		bar, ratio*100, doneF, pb.totalFiles,
 		formatBytes(doneB), formatBytes(displayTotal),
-		formatBytes(int64(speed)),
-		etaStr,
+		formatBytes(int64(speed)), etaStr,
 	)
 }
 

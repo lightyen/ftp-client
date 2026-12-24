@@ -1,17 +1,20 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type downloadTask struct {
 	remote  Entry
-	relPath string // 相對於輸出根目錄 (*os.Root) 的路徑
+	relPath string
 }
 
 type downloadFailure struct {
@@ -23,109 +26,65 @@ type batchResult struct {
 	downloadedFiles int
 	downloadedBytes int64
 	failures        []downloadFailure
-	workerWarnings  []string
 }
 
-// openOutputRoot 確保輸出目錄存在並開啟 *os.Root，由作業系統層級防止路徑穿越與 Symlink 逃逸。
 func openOutputRoot(outDir string) (*os.Root, error) {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("建立輸出目錄 %q 失敗: %w", outDir, err)
 	}
-	root, err := os.OpenRoot(outDir)
-	if err != nil {
-		return nil, fmt.Errorf("開啟輸出根目錄 %q 失敗: %w", outDir, err)
-	}
-	return root, nil
+	return os.OpenRoot(outDir)
 }
 
-// buildDownloadTasks 將遠端檔案清單轉成相對於輸出根目錄的下載任務。
 func buildDownloadTasks(files []Entry, remoteRoot string) []downloadTask {
 	rootClean := normalizeRemoteDir(remoteRoot)
-	tasks := make([]downloadTask, 0, len(files))
+	prefix, baseDir := "/", ""
+	if rootClean != "/" {
+		prefix, baseDir = rootClean+"/", path.Base(rootClean)
+	}
 
-	for _, f := range files {
-		rel := strings.TrimPrefix(f.Path, rootClean)
-		rel = strings.TrimPrefix(rel, "/")
-		if rel == "" {
-			rel = f.Name
+	tasks := make([]downloadTask, len(files))
+	for i, f := range files {
+		rel := cmp.Or(strings.TrimPrefix(strings.TrimPrefix(f.Path, prefix), "/"), f.Name)
+		if baseDir != "" {
+			rel = path.Join(baseDir, rel)
 		}
-		tasks = append(tasks, downloadTask{
-			remote:  f,
-			relPath: filepath.FromSlash(rel),
-		})
+		tasks[i] = downloadTask{remote: f, relPath: filepath.FromSlash(rel)}
 	}
 	return tasks
 }
 
-// downloadBatch 使用 Worker Pool 平行下載檔案至 outRoot 並即時更新進度條。
-// Worker 0 重用 primaryClient；其餘 Worker 透過 dialClient 建立獨立連線。
-func downloadBatch(
-	ctx context.Context,
-	primaryClient *FTPSClient,
-	dialClient func(ctx context.Context) (*FTPSClient, error),
-	outRoot *os.Root,
-	tasks []downloadTask,
-	concurrency int,
-) batchResult {
-	var totalExpectedBytes int64
+func downloadBatch(ctx context.Context, client *SFTPClient, outRoot *os.Root, tasks []downloadTask, concurrency int) batchResult {
+	var totalBytes int64
 	for _, t := range tasks {
-		totalExpectedBytes += t.remote.Size
+		totalBytes += t.remote.Size
 	}
 
 	workers := min(max(concurrency, 1), len(tasks))
-
 	fmt.Printf("\n開始平行下載 (workers=%d)...\n", workers)
-	pb := newProgressBar(len(tasks), totalExpectedBytes)
-
-	taskCh := make(chan downloadTask, len(tasks))
-	for _, t := range tasks {
-		taskCh <- t
-	}
-	close(taskCh)
+	pb := newProgressBar(len(tasks), totalBytes)
 
 	var (
+		idx      atomic.Int64
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		failures []downloadFailure
-		warnings []string
 	)
 
-	recordFailure := func(remotePath string, err error) {
-		mu.Lock()
-		failures = append(failures, downloadFailure{remotePath: remotePath, err: err})
-		mu.Unlock()
-	}
-
-	recordWarning := func(msg string) {
-		mu.Lock()
-		warnings = append(warnings, msg)
-		mu.Unlock()
-	}
-
-	for workerID := range workers {
+	for range workers {
 		wg.Go(func() {
-			wClient := primaryClient
-			if workerID > 0 {
-				var err error
-				wClient, err = dialClient(ctx)
-				if err != nil {
-					// 額外 Worker 連不上 (例如伺服器限制最大連線數) 時僅記警告，由其餘存活 Worker 完成下載
-					recordWarning(fmt.Sprintf("worker-%d 無法建立連線 (已降級由其他連線接手): %v", workerID, err))
+			for {
+				i := int(idx.Add(1) - 1)
+				if i >= len(tasks) {
 					return
 				}
-				defer wClient.Close()
-			}
-
-			for task := range taskCh {
-				if ctx.Err() != nil {
-					recordFailure(task.remote.Path, ctx.Err())
+				t := tasks[i]
+				if _, err := client.DownloadFile(ctx, t.remote.Path, outRoot, t.relPath, pb); err != nil {
+					mu.Lock()
+					failures = append(failures, downloadFailure{t.remote.Path, err})
+					mu.Unlock()
 					continue
 				}
-				if _, err := wClient.DownloadFileWithProgress(ctx, task.remote.Path, outRoot, task.relPath, pb); err != nil {
-					recordFailure(task.remote.Path, err)
-					continue
-				}
-				pb.IncFile()
+				pb.doneFiles.Add(1)
 			}
 		})
 	}
@@ -137,6 +96,5 @@ func downloadBatch(
 		downloadedFiles: int(pb.doneFiles.Load()),
 		downloadedBytes: pb.doneBytes.Load(),
 		failures:        failures,
-		workerWarnings:  warnings,
 	}
 }
