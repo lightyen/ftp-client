@@ -49,7 +49,7 @@ func parseFlags() (cfg cliConfig) {
 	flag.BoolVar(&cfg.download, "download", false, "實際下載所有符合過濾條件的檔案 (未加此參數時僅預覽清單)")
 	flag.IntVar(&cfg.concurrency, "concurrency", 8, "平行下載的同時 sync 通道數")
 	flag.StringVar(&cfg.outDir, "out", "./downloads", "遞迴下載時的本機儲存根目錄")
-	flag.StringVar(&cfg.remoteFile, "get", "", "單檔下載模式：指定單一遠端檔案路徑")
+	flag.StringVar(&cfg.remoteFile, "get", "", "單檔下載模式：指定單一遠端檔案路徑（支援完整路徑或相對於 -dir 的路徑）")
 	flag.DurationVar(&cfg.timeout, "timeout", 10*time.Second, "連線與單一區塊逾時時間")
 	flag.Parse()
 	return cfg
@@ -78,17 +78,18 @@ func run(ctx context.Context, cfg cliConfig) error {
 		}
 		defer outRoot.Close()
 
-		relName := filepath.Base(cfg.remoteFile)
+		remotePath := resolveRemotePath(cfg.dir, cfg.remoteFile)
+		relName := path.Base(remotePath)
 		localPath := filepath.Join(cfg.outDir, relName)
-		if rEntry, err := client.Stat(ctx, cfg.remoteFile); err == nil && !rEntry.IsDir && isSameLocalFile(outRoot, relName, rEntry.Size) {
+		if rEntry, err := client.Stat(ctx, remotePath); err == nil && !rEntry.IsDir && isSameLocalFile(outRoot, relName, rEntry.Size) {
 			fmt.Printf("檔案已存在且大小相同，略過下載: %s (%s)\n", localPath, formatBytes(rEntry.Size))
 			return nil
 		}
-		n, err := client.DownloadFile(ctx, cfg.remoteFile, outRoot, relName, nil)
+		n, err := client.DownloadFile(ctx, remotePath, outRoot, relName, nil)
 		if err != nil {
 			return fmt.Errorf("下載檔案失敗: %w", err)
 		}
-		fmt.Printf("已下載 %s -> %s (%s)\n", cfg.remoteFile, localPath, formatBytes(n))
+		fmt.Printf("已下載 %s -> %s (%s)\n", remotePath, localPath, formatBytes(n))
 		return nil
 	}
 

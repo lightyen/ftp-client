@@ -23,6 +23,13 @@ type FilterOptions struct {
 
 func normalizeRemoteDir(dir string) string { return path.Clean("/" + dir) }
 
+func resolveRemotePath(baseDir, target string) string {
+	if strings.HasPrefix(target, "/") {
+		return normalizeRemoteDir(target)
+	}
+	return normalizeRemoteDir(path.Join(normalizeRemoteDir(baseDir), target))
+}
+
 func parseCSVPatterns(s string) (out []string) {
 	for part := range strings.SplitSeq(s, ",") {
 		if p := strings.TrimSpace(part); p != "" {
@@ -108,10 +115,7 @@ func (c *ADBClient) resolveTargetDirs(ctx context.Context, baseDir string, rawEn
 	}
 
 	for _, raw := range rawEntries {
-		full := normalizeRemoteDir(raw)
-		if !strings.HasPrefix(raw, "/") {
-			full = normalizeRemoteDir(path.Join(baseClean, raw))
-		}
+		full := resolveRemotePath(baseClean, raw)
 		if !strings.ContainsAny(full, "*?") {
 			addUnique(full)
 			continue
