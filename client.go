@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,7 +54,11 @@ func Dial(ctx context.Context, addr, user, pass string, timeout time.Duration, h
 	}
 
 	sshClient := ssh.NewClient(c, chans, reqs)
-	sftpClient, err := sftp.NewClient(sshClient)
+	sftpClient, err := sftp.NewClient(
+		sshClient,
+		sftp.UseFstat(true),
+		sftp.MaxConcurrentRequestsPerFile(16),
+	)
 	stop()
 	if err != nil {
 		_ = sshClient.Close()
@@ -89,9 +94,10 @@ func (c *SFTPClient) DownloadFile(ctx context.Context, remotePath string, root *
 		}
 	}
 
-	outFile, err := root.Create(relPath)
+	tmpPath := relPath + ".part"
+	outFile, err := root.Create(tmpPath)
 	if err != nil {
-		return 0, fmt.Errorf("建立本機檔案 %q 失敗: %w", relPath, err)
+		return 0, fmt.Errorf("建立本機暫存檔 %q 失敗: %w", tmpPath, err)
 	}
 
 	stop := context.AfterFunc(ctx, func() { _ = src.Close() })
@@ -103,14 +109,18 @@ func (c *SFTPClient) DownloadFile(ctx context.Context, remotePath string, root *
 	stop()
 	closeErr := outFile.Close()
 
-	if copyErr != nil {
-		_ = root.Remove(relPath)
+	if err := cmp.Or(copyErr, closeErr); err != nil {
+		_ = root.Remove(tmpPath)
 		if ctx.Err() != nil {
 			return written, ctx.Err()
 		}
-		return written, fmt.Errorf("接收檔案內容失敗: %w", copyErr)
+		return written, fmt.Errorf("接收檔案內容失敗: %w", err)
 	}
-	return written, closeErr
+	if err := root.Rename(tmpPath, relPath); err != nil {
+		_ = root.Remove(tmpPath)
+		return written, fmt.Errorf("寫入本機檔案 %q 失敗: %w", relPath, err)
+	}
+	return written, nil
 }
 
 func (c *SFTPClient) Close() error {

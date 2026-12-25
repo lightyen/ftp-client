@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,8 +38,8 @@ type cliConfig struct {
 
 func parseFlags() (cfg cliConfig) {
 	flag.StringVar(&cfg.addr, "addr", "192.168.68.53:2121", "SFTP 伺服器位址 (host:port)")
-	flag.StringVar(&cfg.user, "user", "myuser", "登入帳號")
-	flag.StringVar(&cfg.pass, "pass", "mypassword", "登入密碼")
+	flag.StringVar(&cfg.user, "user", "", "登入帳號")
+	flag.StringVar(&cfg.pass, "pass", "", "登入密碼")
 	flag.StringVar(&cfg.dir, "dir", "/", "起始遍歷的遠端資料夾")
 	flag.StringVar(&cfg.dirListFile, "dir-list", "", "從檔案讀取目標遠端資料夾清單（每行一筆，支援完整路徑、相對於 -dir 的名稱或 * ? 萬用字元；# 開頭為註解）")
 	flag.StringVar(&cfg.skippedFile, "skipped-file", "./skipped-dirs.txt", "使用 -dir-list 時，略過資料夾路徑的輸出檔案")
@@ -51,7 +52,7 @@ func parseFlags() (cfg cliConfig) {
 		return nil
 	})
 	flag.BoolVar(&cfg.download, "download", false, "實際下載所有符合過濾條件的檔案 (未加此參數時僅預覽清單)")
-	flag.IntVar(&cfg.concurrency, "concurrency", 4, "平行下載的同時工作數")
+	flag.IntVar(&cfg.concurrency, "concurrency", 8, "平行下載的同時工作數")
 	flag.StringVar(&cfg.outDir, "out", "./downloads", "遞迴下載時的本機儲存根目錄")
 	flag.StringVar(&cfg.remoteFile, "get", "", "單檔下載模式：指定單一遠端檔案路徑")
 	flag.StringVar(&cfg.knownHosts, "known-hosts", "", "SSH known_hosts 檔案路徑（留空則略過驗證主機金鑰）")
@@ -87,11 +88,16 @@ func run(ctx context.Context, cfg cliConfig) error {
 		defer outRoot.Close()
 
 		relName := filepath.Base(cfg.remoteFile)
+		localPath := filepath.Join(cfg.outDir, relName)
+		if rInfo, err := client.Stat(cfg.remoteFile); err == nil && isSameLocalFile(outRoot, relName, rInfo.Size()) {
+			fmt.Printf("檔案已存在且大小相同，略過下載: %s (%s)\n", localPath, formatBytes(rInfo.Size()))
+			return nil
+		}
 		n, err := client.DownloadFile(ctx, cfg.remoteFile, outRoot, relName, nil)
 		if err != nil {
 			return fmt.Errorf("下載檔案失敗: %w", err)
 		}
-		fmt.Printf("已下載 %s -> %s (%s)\n", cfg.remoteFile, filepath.Join(cfg.outDir, relName), formatBytes(n))
+		fmt.Printf("已下載 %s -> %s (%s)\n", cfg.remoteFile, localPath, formatBytes(n))
 		return nil
 	}
 
@@ -153,12 +159,50 @@ func run(ctx context.Context, cfg cliConfig) error {
 		}
 	}
 
+	var outRoot *os.Root
+	clients := []*SFTPClient{client}
+	if cfg.download {
+		if outRoot, err = openOutputRoot(cfg.outDir); err != nil {
+			return err
+		}
+		defer outRoot.Close()
+
+		var (
+			mu sync.Mutex
+			wg sync.WaitGroup
+		)
+		for range max(cfg.concurrency-1, 0) {
+			wg.Go(func() {
+				if c, err := Dial(ctx, cfg.addr, cfg.user, cfg.pass, cfg.timeout, hostKeyCallback); err == nil {
+					mu.Lock()
+					clients = append(clients, c)
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		defer func() {
+			for _, c := range clients[1:] {
+				_ = c.Close()
+			}
+		}()
+		defer context.AfterFunc(ctx, func() {
+			for _, c := range clients[1:] {
+				_ = c.Close()
+			}
+		})()
+	}
+
 	opts := FilterOptions{IncludeDirs: cfg.includeDirs, ExcludeDirs: cfg.excludeDirs}
 	var (
-		files        []Entry
-		tasks        []downloadTask
-		skippedFile  *os.File
-		skippedCount int
+		foundFiles      int
+		foundBytes      int64
+		downloadedFiles int
+		downloadedBytes int64
+		skippedFiles    int
+		failures        []downloadFailure
+		skippedFile     *os.File
+		skippedCount    int
 	)
 	defer func() {
 		if skippedFile != nil {
@@ -189,8 +233,30 @@ func run(ctx context.Context, cfg cliConfig) error {
 			skippedCount++
 			continue
 		}
-		files = append(files, dirFiles...)
-		tasks = append(tasks, buildDownloadTasks(dirFiles, dir)...)
+
+		foundFiles += len(dirFiles)
+		for _, f := range dirFiles {
+			foundBytes += f.Size
+		}
+
+		if cfg.download && len(dirFiles) > 0 {
+			pending, skipped := filterPendingTasks(outRoot, buildDownloadTasks(dirFiles, dir))
+			skippedFiles += skipped
+			if len(pending) == 0 {
+				fmt.Printf("  已存在相同檔案，略過全部 %d 個檔案\n", skipped)
+				continue
+			}
+			if skipped > 0 {
+				fmt.Printf("  略過 %d 個已存在檔案，開始下載剩餘 %d 個檔案\n", skipped, len(pending))
+			}
+			res := downloadBatch(ctx, clients, outRoot, pending)
+			downloadedFiles += res.downloadedFiles
+			downloadedBytes += res.downloadedBytes
+			failures = append(failures, res.failures...)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
 	}
 
 	if skippedFile != nil {
@@ -202,46 +268,29 @@ func run(ctx context.Context, cfg cliConfig) error {
 		fmt.Printf("已將 %d 個略過的資料夾路徑寫入 %s\n", skippedCount, cfg.skippedFile)
 	}
 
-	var totalBytes int64
-	for _, f := range files {
-		totalBytes += f.Size
-	}
-
-	if cfg.dirListFile != "" {
+	if !cfg.download {
 		fmt.Printf("在清單的 %d 個資料夾中找到 %d 個符合過濾條件的檔案 (共 %s)\n",
-			len(targetDirs), len(files), formatBytes(totalBytes))
-	} else {
-		fmt.Printf("在 %s 找到 %d 個符合過濾條件的檔案 (共 %s):\n",
-			normalizeRemoteDir(cfg.dir), len(files), formatBytes(totalBytes))
-		for _, f := range files {
-			fmt.Printf(" - %s (%s)\n", f.Path, formatBytes(f.Size))
-		}
-	}
-
-	if !cfg.download || len(files) == 0 {
-		if !cfg.download && len(files) > 0 {
+			len(targetDirs), foundFiles, formatBytes(foundBytes))
+		if foundFiles > 0 {
 			fmt.Println("\n(預覽模式：若要實際下載上述檔案，請加上 -download 參數)")
 		}
 		return nil
 	}
-
-	outRoot, err := openOutputRoot(cfg.outDir)
-	if err != nil {
-		return err
+	if foundFiles == 0 {
+		fmt.Println("沒有找到符合過濾條件的檔案")
+		return nil
 	}
-	defer outRoot.Close()
 
-	res := downloadBatch(ctx, client, outRoot, tasks, cfg.concurrency)
-	if len(res.failures) > 0 {
-		fmt.Fprintf(os.Stderr, "下載結束，有 %d 個檔案失敗:\n", len(res.failures))
-		for _, f := range res.failures {
+	if len(failures) > 0 {
+		fmt.Fprintf(os.Stderr, "下載結束，有 %d 個檔案失敗:\n", len(failures))
+		for _, f := range failures {
 			fmt.Fprintf(os.Stderr, " - %s: %v\n", f.remotePath, f.err)
 		}
 		return errors.New("部分檔案下載失敗")
 	}
 
-	fmt.Printf("全部下載完成：%d 個檔案 (%s) 已儲存至 %s\n",
-		res.downloadedFiles, formatBytes(res.downloadedBytes), cfg.outDir)
+	fmt.Printf("全部完成：新下載 %d 個檔案 (%s)，略過 %d 個已存在檔案，儲存至 %s\n",
+		downloadedFiles, formatBytes(downloadedBytes), skippedFiles, cfg.outDir)
 	return nil
 }
 

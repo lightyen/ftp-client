@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,19 @@ func openOutputRoot(outDir string) (*os.Root, error) {
 	return os.OpenRoot(outDir)
 }
 
+func isSameLocalFile(root *os.Root, relPath string, size int64) bool {
+	info, err := root.Stat(relPath)
+	return err == nil && info.Mode().IsRegular() && info.Size() == size
+}
+
+func filterPendingTasks(root *os.Root, tasks []downloadTask) (pending []downloadTask, skipped int) {
+	total := len(tasks)
+	pending = slices.DeleteFunc(tasks, func(t downloadTask) bool {
+		return isSameLocalFile(root, t.relPath, t.remote.Size)
+	})
+	return pending, total - len(pending)
+}
+
 func buildDownloadTasks(files []Entry, remoteRoot string) []downloadTask {
 	rootClean := normalizeRemoteDir(remoteRoot)
 	prefix, baseDir := "/", ""
@@ -53,14 +67,12 @@ func buildDownloadTasks(files []Entry, remoteRoot string) []downloadTask {
 	return tasks
 }
 
-func downloadBatch(ctx context.Context, client *SFTPClient, outRoot *os.Root, tasks []downloadTask, concurrency int) batchResult {
+func downloadBatch(ctx context.Context, clients []*SFTPClient, outRoot *os.Root, tasks []downloadTask) batchResult {
 	var totalBytes int64
 	for _, t := range tasks {
 		totalBytes += t.remote.Size
 	}
 
-	workers := min(max(concurrency, 1), len(tasks))
-	fmt.Printf("\n開始平行下載 (workers=%d)...\n", workers)
 	pb := newProgressBar(len(tasks), totalBytes)
 
 	var (
@@ -70,7 +82,9 @@ func downloadBatch(ctx context.Context, client *SFTPClient, outRoot *os.Root, ta
 		failures []downloadFailure
 	)
 
-	for range workers {
+	workers := min(len(clients), len(tasks))
+	for w := range workers {
+		wClient := clients[w]
 		wg.Go(func() {
 			for {
 				i := int(idx.Add(1) - 1)
@@ -78,7 +92,7 @@ func downloadBatch(ctx context.Context, client *SFTPClient, outRoot *os.Root, ta
 					return
 				}
 				t := tasks[i]
-				if _, err := client.DownloadFile(ctx, t.remote.Path, outRoot, t.relPath, pb); err != nil {
+				if _, err := wClient.DownloadFile(ctx, t.remote.Path, outRoot, t.relPath, pb); err != nil {
 					mu.Lock()
 					failures = append(failures, downloadFailure{t.remote.Path, err})
 					mu.Unlock()

@@ -159,7 +159,7 @@ func TestSFTPWalkFilterAndParallelDownload(t *testing.T) {
 	}
 	defer outRoot.Close()
 
-	res := downloadBatch(ctx, client, outRoot, buildDownloadTasks(matched, "/"), 3)
+	res := downloadBatch(ctx, []*SFTPClient{client, client}, outRoot, buildDownloadTasks(matched, "/"))
 	if len(res.failures) != 0 || res.downloadedFiles != 2 {
 		t.Fatalf("unexpected batch result: %+v", res)
 	}
@@ -169,6 +169,28 @@ func TestSFTPWalkFilterAndParallelDownload(t *testing.T) {
 		if err != nil || string(got) != files["/"+rel] {
 			t.Fatalf("%s = (%q, %v), want %q", rel, got, err, files["/"+rel])
 		}
+	}
+
+	// 第二次過濾：所有檔案大小皆相同，應全部略過 (pending=0, skipped=2)
+	pending, skipped := filterPendingTasks(outRoot, buildDownloadTasks(matched, "/"))
+	if len(pending) != 0 || skipped != 2 {
+		t.Fatalf("second run got pending=%d skipped=%d, want pending=0 skipped=2", len(pending), skipped)
+	}
+
+	// 若本機檔案大小不符（例如下載不完整），應重新納入下載並覆蓋成完整內容
+	if err := os.WriteFile(filepath.Join(outDir, "hello/a.txt"), []byte("ab"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pending, skipped = filterPendingTasks(outRoot, buildDownloadTasks(matched, "/"))
+	if len(pending) != 1 || skipped != 1 || pending[0].remote.Name != "a.txt" {
+		t.Fatalf("partial file run got pending=%+v skipped=%d, want 1 (a.txt) and skipped=1", pending, skipped)
+	}
+	res2 := downloadBatch(ctx, []*SFTPClient{client}, outRoot, pending)
+	if len(res2.failures) != 0 || res2.downloadedFiles != 1 {
+		t.Fatalf("re-download failed: %+v", res2)
+	}
+	if got, err := os.ReadFile(filepath.Join(outDir, "hello/a.txt")); err != nil || string(got) != "alpha" {
+		t.Fatalf("re-downloaded content = (%q, %v), want %q", got, err, "alpha")
 	}
 }
 
