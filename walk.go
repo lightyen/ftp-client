@@ -10,9 +10,10 @@ import (
 )
 
 type Entry struct {
-	Name string
-	Path string
-	Size int64
+	Name  string
+	Path  string
+	Size  int64
+	IsDir bool
 }
 
 type FilterOptions struct {
@@ -38,7 +39,7 @@ func matchAnyPattern(name string, patterns []string) bool {
 	})
 }
 
-func (c *SFTPClient) FindFilteredFiles(ctx context.Context, rootDir string, opts FilterOptions, showProgress bool) ([]Entry, error) {
+func (c *ADBClient) FindFilteredFiles(ctx context.Context, rootDir string, opts FilterOptions, showProgress bool) ([]Entry, error) {
 	rootDir = normalizeRemoteDir(rootDir)
 	var (
 		files   []Entry
@@ -50,24 +51,22 @@ func (c *SFTPClient) FindFilteredFiles(ctx context.Context, rootDir string, opts
 		if showProgress {
 			fmt.Printf("\r  掃描中 (%d 資料夾, %d 檔案): %.40s\033[K", scanned, len(files), path.Base(dir))
 		}
-		infos, err := c.readDir(ctx, dir)
+		entries, err := c.readDir(ctx, dir)
 		if err != nil {
 			return err
 		}
-		for _, info := range infos {
-			name := info.Name()
-			if name == "" || strings.HasPrefix(name, ".") {
+		for _, e := range entries {
+			if e.Name == "" || strings.HasPrefix(e.Name, ".") {
 				continue
 			}
-			full := path.Join(dir, name)
-			if info.IsDir() {
-				if !matchAnyPattern(name, opts.ExcludeDirs) {
-					if err := walk(full, matched || matchAnyPattern(name, opts.IncludeDirs)); err != nil {
+			if e.IsDir {
+				if !matchAnyPattern(e.Name, opts.ExcludeDirs) {
+					if err := walk(e.Path, matched || matchAnyPattern(e.Name, opts.IncludeDirs)); err != nil {
 						return err
 					}
 				}
 			} else if matched {
-				files = append(files, Entry{Name: name, Path: full, Size: info.Size()})
+				files = append(files, e)
 			}
 		}
 		return nil
@@ -95,10 +94,10 @@ func loadDirList(filePath string) ([]string, error) {
 	return dirs, nil
 }
 
-func (c *SFTPClient) resolveTargetDirs(ctx context.Context, baseDir string, rawEntries []string) ([]string, []string, error) {
+func (c *ADBClient) resolveTargetDirs(ctx context.Context, baseDir string, rawEntries []string) ([]string, []string, error) {
 	baseClean := normalizeRemoteDir(baseDir)
 	seen := make(map[string]bool, len(rawEntries))
-	dirCache := make(map[string][]os.FileInfo)
+	dirCache := make(map[string][]Entry)
 
 	var resolved, warnings []string
 	addUnique := func(p string) {
@@ -122,20 +121,20 @@ func (c *SFTPClient) resolveTargetDirs(ctx context.Context, baseDir string, rawE
 		}
 
 		parentDir, pattern := path.Dir(full), strings.ReplaceAll(path.Base(full), "[", "\\[")
-		infos, ok := dirCache[parentDir]
+		entries, ok := dirCache[parentDir]
 		if !ok {
 			var err error
-			if infos, err = c.readDir(ctx, parentDir); err != nil {
+			if entries, err = c.readDir(ctx, parentDir); err != nil {
 				return nil, warnings, fmt.Errorf("列出目錄 %q 以比對 %q 失敗: %w", parentDir, raw, err)
 			}
-			dirCache[parentDir] = infos
+			dirCache[parentDir] = entries
 		}
 
 		matched := false
-		for _, info := range infos {
-			if info.IsDir() && !strings.HasPrefix(info.Name(), ".") {
-				if ok, err := path.Match(pattern, info.Name()); err == nil && ok {
-					addUnique(path.Join(parentDir, info.Name()))
+		for _, e := range entries {
+			if e.IsDir && !strings.HasPrefix(e.Name, ".") {
+				if ok, err := path.Match(pattern, e.Name); err == nil && ok {
+					addUnique(e.Path)
 					matched = true
 				}
 			}

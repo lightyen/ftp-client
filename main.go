@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -14,15 +15,11 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 type cliConfig struct {
-	addr        string
-	user        string
-	pass        string
+	adbAddr     string
+	device      string
 	dir         string
 	dirListFile string
 	skippedFile string
@@ -32,15 +29,13 @@ type cliConfig struct {
 	concurrency int
 	outDir      string
 	remoteFile  string
-	knownHosts  string
 	timeout     time.Duration
 }
 
 func parseFlags() (cfg cliConfig) {
-	flag.StringVar(&cfg.addr, "addr", "192.168.68.53:2121", "SFTP 伺服器位址 (host:port)")
-	flag.StringVar(&cfg.user, "user", "", "登入帳號")
-	flag.StringVar(&cfg.pass, "pass", "", "登入密碼")
-	flag.StringVar(&cfg.dir, "dir", "/", "起始遍歷的遠端資料夾")
+	flag.StringVar(&cfg.adbAddr, "adb", "127.0.0.1:5037", "ADB Server 位址 (host:port)")
+	flag.StringVar(&cfg.device, "device", "", "Android 裝置序號或無線偵錯位址 (例如 192.168.68.53:41235；留空則自動選取目前已連線裝置)")
+	flag.StringVar(&cfg.dir, "dir", "/sdcard", "起始遍歷的手機端資料夾")
 	flag.StringVar(&cfg.dirListFile, "dir-list", "", "從檔案讀取目標遠端資料夾清單（每行一筆，支援完整路徑、相對於 -dir 的名稱或 * ? 萬用字元；# 開頭為註解）")
 	flag.StringVar(&cfg.skippedFile, "skipped-file", "./skipped-dirs.txt", "使用 -dir-list 時，略過資料夾路徑的輸出檔案")
 	flag.Func("dir-filter", "只下載符合名稱的資料夾內容，支援萬用字元與逗號分隔", func(s string) error {
@@ -52,29 +47,25 @@ func parseFlags() (cfg cliConfig) {
 		return nil
 	})
 	flag.BoolVar(&cfg.download, "download", false, "實際下載所有符合過濾條件的檔案 (未加此參數時僅預覽清單)")
-	flag.IntVar(&cfg.concurrency, "concurrency", 8, "平行下載的同時工作數")
+	flag.IntVar(&cfg.concurrency, "concurrency", 8, "平行下載的同時 sync 通道數")
 	flag.StringVar(&cfg.outDir, "out", "./downloads", "遞迴下載時的本機儲存根目錄")
 	flag.StringVar(&cfg.remoteFile, "get", "", "單檔下載模式：指定單一遠端檔案路徑")
-	flag.StringVar(&cfg.knownHosts, "known-hosts", "", "SSH known_hosts 檔案路徑（留空則略過驗證主機金鑰）")
-	flag.DurationVar(&cfg.timeout, "timeout", 5*time.Second, "連線逾時時間")
+	flag.DurationVar(&cfg.timeout, "timeout", 10*time.Second, "連線與單一區塊逾時時間")
 	flag.Parse()
 	return cfg
 }
 
 func run(ctx context.Context, cfg cliConfig) error {
-	var hostKeyCallback ssh.HostKeyCallback
-	if cfg.knownHosts != "" {
-		cb, err := knownhosts.New(cfg.knownHosts)
-		if err != nil {
-			return fmt.Errorf("讀取 known_hosts (%s) 失敗: %w", cfg.knownHosts, err)
-		}
-		hostKeyCallback = cb
-	}
+	targetLabel := cmp.Or(cfg.device, "預設已連線裝置")
+	fmt.Printf("透過 ADB (%s) 連線至 %s...\n", cfg.adbAddr, targetLabel)
 
-	fmt.Printf("連線至 %s...\n", cfg.addr)
-	client, err := Dial(ctx, cfg.addr, cfg.user, cfg.pass, cfg.timeout, hostKeyCallback)
+	feats, err := ProbeADB(ctx, cfg.adbAddr, cfg.device, cfg.timeout)
 	if err != nil {
-		return fmt.Errorf("連線錯誤: %w", err)
+		return fmt.Errorf("ADB 連線錯誤: %w", err)
+	}
+	client, err := Dial(ctx, cfg.adbAddr, cfg.device, cfg.timeout, feats)
+	if err != nil {
+		return fmt.Errorf("ADB sync 啟動錯誤: %w", err)
 	}
 	defer client.Close()
 	defer context.AfterFunc(ctx, func() { _ = client.Close() })()
@@ -89,8 +80,8 @@ func run(ctx context.Context, cfg cliConfig) error {
 
 		relName := filepath.Base(cfg.remoteFile)
 		localPath := filepath.Join(cfg.outDir, relName)
-		if rInfo, err := client.Stat(cfg.remoteFile); err == nil && isSameLocalFile(outRoot, relName, rInfo.Size()) {
-			fmt.Printf("檔案已存在且大小相同，略過下載: %s (%s)\n", localPath, formatBytes(rInfo.Size()))
+		if rEntry, err := client.Stat(ctx, cfg.remoteFile); err == nil && !rEntry.IsDir && isSameLocalFile(outRoot, relName, rEntry.Size) {
+			fmt.Printf("檔案已存在且大小相同，略過下載: %s (%s)\n", localPath, formatBytes(rEntry.Size))
 			return nil
 		}
 		n, err := client.DownloadFile(ctx, cfg.remoteFile, outRoot, relName, nil)
@@ -103,36 +94,35 @@ func run(ctx context.Context, cfg cliConfig) error {
 
 	if !cfg.download && cfg.dirListFile == "" {
 		dir := normalizeRemoteDir(cfg.dir)
-		infos, err := client.readDir(ctx, dir)
+		entries, err := client.readDir(ctx, dir)
 		if err != nil {
 			return fmt.Errorf("讀取目錄失敗: %w", err)
 		}
-		slices.SortFunc(infos, func(a, b os.FileInfo) int { return strings.Compare(a.Name(), b.Name()) })
+		slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
 
-		var dirs, files []os.FileInfo
+		var dirs, files []Entry
 		var totalBytes int64
-		for _, info := range infos {
-			name := info.Name()
-			if name == "" || strings.HasPrefix(name, ".") {
+		for _, e := range entries {
+			if e.Name == "" || strings.HasPrefix(e.Name, ".") {
 				continue
 			}
-			if info.IsDir() {
-				if !matchAnyPattern(name, cfg.excludeDirs) && (len(cfg.includeDirs) == 0 || matchAnyPattern(name, cfg.includeDirs)) {
-					dirs = append(dirs, info)
+			if e.IsDir {
+				if !matchAnyPattern(e.Name, cfg.excludeDirs) && (len(cfg.includeDirs) == 0 || matchAnyPattern(e.Name, cfg.includeDirs)) {
+					dirs = append(dirs, e)
 				}
 			} else if len(cfg.includeDirs) == 0 {
-				files = append(files, info)
-				totalBytes += info.Size()
+				files = append(files, e)
+				totalBytes += e.Size
 			}
 		}
 
 		fmt.Printf("在 %s 第一層找到 %d 個資料夾、%d 個檔案 (共 %s):\n",
 			dir, len(dirs), len(files), formatBytes(totalBytes))
 		for _, d := range dirs {
-			fmt.Printf(" - [DIR] %s\n", path.Join(dir, d.Name()))
+			fmt.Printf(" - [DIR] %s\n", d.Path)
 		}
 		for _, f := range files {
-			fmt.Printf(" - %s (%s)\n", path.Join(dir, f.Name()), formatBytes(f.Size()))
+			fmt.Printf(" - %s (%s)\n", f.Path, formatBytes(f.Size))
 		}
 		if len(dirs)+len(files) > 0 {
 			fmt.Println("\n(預覽模式：僅顯示第一層；若要遞迴下載請加上 -download 參數)")
@@ -160,7 +150,7 @@ func run(ctx context.Context, cfg cliConfig) error {
 	}
 
 	var outRoot *os.Root
-	clients := []*SFTPClient{client}
+	clients := []*ADBClient{client}
 	if cfg.download {
 		if outRoot, err = openOutputRoot(cfg.outDir); err != nil {
 			return err
@@ -173,7 +163,7 @@ func run(ctx context.Context, cfg cliConfig) error {
 		)
 		for range max(cfg.concurrency-1, 0) {
 			wg.Go(func() {
-				if c, err := Dial(ctx, cfg.addr, cfg.user, cfg.pass, cfg.timeout, hostKeyCallback); err == nil {
+				if c, err := Dial(ctx, cfg.adbAddr, cfg.device, cfg.timeout, feats); err == nil {
 					mu.Lock()
 					clients = append(clients, c)
 					mu.Unlock()

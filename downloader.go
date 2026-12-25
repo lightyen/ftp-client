@@ -67,7 +67,7 @@ func buildDownloadTasks(files []Entry, remoteRoot string) []downloadTask {
 	return tasks
 }
 
-func downloadBatch(ctx context.Context, clients []*SFTPClient, outRoot *os.Root, tasks []downloadTask) batchResult {
+func downloadBatch(ctx context.Context, clients []*ADBClient, outRoot *os.Root, tasks []downloadTask) batchResult {
 	var totalBytes int64
 	for _, t := range tasks {
 		totalBytes += t.remote.Size

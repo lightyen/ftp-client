@@ -1,42 +1,24 @@
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/pkg/sftp"
-	"golang.org/x/crypto/ssh"
 )
 
-func startMockSFTPServer(t *testing.T, wantUser, wantPass string) string {
+func startMockADBServer(t *testing.T, srvRoot string, v2 bool) string {
 	t.Helper()
-
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	srvCfg := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if c.User() == wantUser && string(pass) == wantPass {
-				return nil, nil
-			}
-			return nil, os.ErrPermission
-		},
-	}
-	srvCfg.AddHostKey(signer)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -44,60 +26,204 @@ func startMockSFTPServer(t *testing.T, wantUser, wantPass string) string {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	handlers := sftp.InMemHandler()
 	go func() {
 		for {
 			nc, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go func() {
-				defer nc.Close()
-				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
-				if err != nil {
-					return
-				}
-				go ssh.DiscardRequests(reqs)
-
-				for newCh := range chans {
-					if newCh.ChannelType() != "session" {
-						_ = newCh.Reject(ssh.UnknownChannelType, "unknown")
-						continue
-					}
-					ch, requests, err := newCh.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						for req := range requests {
-							_ = req.Reply(req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp", nil)
-						}
-					}()
-					srv := sftp.NewRequestServer(ch, handlers)
-					_ = srv.Serve()
-					_ = srv.Close()
-				}
-			}()
+			go handleMockADBConn(nc, srvRoot, v2)
 		}
 	}()
-
 	return ln.Addr().String()
 }
 
-func seedRemoteFiles(t *testing.T, c *SFTPClient, files map[string]string) {
+func handleMockADBConn(conn net.Conn, srvRoot string, v2 bool) {
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	for {
+		var lenHex [4]byte
+		if _, err := io.ReadFull(br, lenHex[:]); err != nil {
+			return
+		}
+		n, err := strconv.ParseUint(string(lenHex[:]), 16, 32)
+		if err != nil {
+			return
+		}
+		cmdBytes := make([]byte, n)
+		if _, err := io.ReadFull(br, cmdBytes); err != nil {
+			return
+		}
+		cmd := string(cmdBytes)
+
+		switch {
+		case cmd == "host:features" || strings.HasSuffix(cmd, ":features"):
+			feats := "shell_v2,cmd"
+			if v2 {
+				feats += ",stat_v2,ls_v2"
+			}
+			_, _ = fmt.Fprintf(conn, "OKAY%04x%s", len(feats), feats)
+		case strings.HasPrefix(cmd, "host:connect:"):
+			msg := "connected"
+			_, _ = fmt.Fprintf(conn, "OKAY%04x%s", len(msg), msg)
+		case cmd == "host:transport-any" || strings.HasPrefix(cmd, "host:transport:"):
+			_, _ = conn.Write([]byte("OKAY"))
+		case cmd == "sync:":
+			_, _ = conn.Write([]byte("OKAY"))
+			serveMockADBSync(conn, br, srvRoot)
+			return
+		default:
+			msg := "unsupported: " + cmd
+			_, _ = fmt.Fprintf(conn, "FAIL%04x%s", len(msg), msg)
+		}
+	}
+}
+
+func modeFromFileInfo(info os.FileInfo) uint32 {
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		return 0o120777
+	case info.IsDir():
+		return 0o040755
+	default:
+		return 0o100644
+	}
+}
+
+func serveMockADBSync(conn net.Conn, br *bufio.Reader, srvRoot string) {
+	resolve := func(remote string) string {
+		return filepath.Join(srvRoot, filepath.FromSlash(normalizeRemoteDir(remote)))
+	}
+
+	var hdr [8]byte
+	for {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		id := string(hdr[:4])
+		pathLen := binary.LittleEndian.Uint32(hdr[4:8])
+		pathBytes := make([]byte, pathLen)
+		if _, err := io.ReadFull(br, pathBytes); err != nil {
+			return
+		}
+		localPath := resolve(string(pathBytes))
+
+		switch id {
+		case "QUIT":
+			return
+		case "STA2":
+			var pkt [72]byte
+			copy(pkt[:4], "STA2")
+			info, err := os.Stat(localPath)
+			if err != nil {
+				errno := uint32(2)
+				if errors.Is(err, fs.ErrPermission) {
+					errno = 13
+				}
+				binary.LittleEndian.PutUint32(pkt[4:8], errno)
+			} else {
+				binary.LittleEndian.PutUint32(pkt[24:28], modeFromFileInfo(info))
+				binary.LittleEndian.PutUint64(pkt[40:48], uint64(info.Size()))
+			}
+			_, _ = conn.Write(pkt[:])
+		case "STAT":
+			var pkt [16]byte
+			copy(pkt[:4], "STAT")
+			statFn := os.Lstat
+			if strings.HasSuffix(string(pathBytes), "/") {
+				statFn = os.Stat
+			}
+			if info, err := statFn(localPath); err == nil {
+				binary.LittleEndian.PutUint32(pkt[4:8], modeFromFileInfo(info))
+				binary.LittleEndian.PutUint32(pkt[8:12], uint32(info.Size()))
+			}
+			_, _ = conn.Write(pkt[:])
+		case "LIS2":
+			entries, err := os.ReadDir(localPath)
+			if err == nil {
+				for _, name := range []string{".", ".."} {
+					var pkt [76]byte
+					copy(pkt[:4], "DNT2")
+					binary.LittleEndian.PutUint32(pkt[24:28], 0o040755)
+					binary.LittleEndian.PutUint32(pkt[72:76], uint32(len(name)))
+					_, _ = conn.Write(pkt[:])
+					_, _ = conn.Write([]byte(name))
+				}
+				for _, e := range entries {
+					info, err := os.Lstat(filepath.Join(localPath, e.Name()))
+					if err != nil {
+						continue
+					}
+					var pkt [76]byte
+					copy(pkt[:4], "DNT2")
+					binary.LittleEndian.PutUint32(pkt[24:28], modeFromFileInfo(info))
+					binary.LittleEndian.PutUint64(pkt[40:48], uint64(info.Size()))
+					binary.LittleEndian.PutUint32(pkt[72:76], uint32(len(e.Name())))
+					_, _ = conn.Write(pkt[:])
+					_, _ = conn.Write([]byte(e.Name()))
+				}
+			}
+			var done [76]byte
+			copy(done[:4], "DONE")
+			_, _ = conn.Write(done[:])
+		case "LIST":
+			entries, err := os.ReadDir(localPath)
+			if err == nil {
+				for _, e := range entries {
+					info, err := os.Lstat(filepath.Join(localPath, e.Name()))
+					if err != nil {
+						continue
+					}
+					var pkt [20]byte
+					copy(pkt[:4], "DENT")
+					binary.LittleEndian.PutUint32(pkt[4:8], modeFromFileInfo(info))
+					binary.LittleEndian.PutUint32(pkt[8:12], uint32(info.Size()))
+					binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(e.Name())))
+					_, _ = conn.Write(pkt[:])
+					_, _ = conn.Write([]byte(e.Name()))
+				}
+			}
+			var done [20]byte
+			copy(done[:4], "DONE")
+			_, _ = conn.Write(done[:])
+		case "RECV":
+			data, err := os.ReadFile(localPath)
+			if err != nil {
+				msg := err.Error()
+				var fail [8]byte
+				copy(fail[:4], "FAIL")
+				binary.LittleEndian.PutUint32(fail[4:8], uint32(len(msg)))
+				_, _ = conn.Write(fail[:])
+				_, _ = conn.Write([]byte(msg))
+				continue
+			}
+			for len(data) > 0 {
+				chunk := data[:min(len(data), 32*1024)]
+				data = data[len(chunk):]
+				var dh [8]byte
+				copy(dh[:4], "DATA")
+				binary.LittleEndian.PutUint32(dh[4:8], uint32(len(chunk)))
+				_, _ = conn.Write(dh[:])
+				_, _ = conn.Write(chunk)
+			}
+			var done [8]byte
+			copy(done[:4], "DONE")
+			_, _ = conn.Write(done[:])
+		}
+	}
+}
+
+func seedLocalFiles(t *testing.T, root string, files map[string]string) {
 	t.Helper()
 	for p, content := range files {
-		if err := c.MkdirAll(path.Dir(p)); err != nil {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		f, err := c.Create(p)
-		if err != nil {
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-		_ = f.Close()
 	}
 }
 
@@ -121,76 +247,98 @@ func TestOutputRootPreventsEscape(t *testing.T) {
 	}
 }
 
-func TestSFTPWalkFilterAndParallelDownload(t *testing.T) {
-	addr := startMockSFTPServer(t, "u", "p")
-	ctx := t.Context()
+func TestADBSyncV1AndV2WalkSkipAndParallelDownload(t *testing.T) {
+	for _, v2 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("v2=%v", v2), func(t *testing.T) {
+			srvRoot := t.TempDir()
+			files := map[string]string{
+				"/storage/root.txt":               "root",
+				"/storage/hello/a.txt":            "alpha",
+				"/storage/hello/b.txt":            "beta!!",
+				"/storage/hello/.hidden":          "secret",
+				"/storage/hello/.secret/nope.txt": "nope",
+				"/storage/skipme/ignored.txt":     "zzz",
+			}
+			seedLocalFiles(t, srvRoot, files)
+			// 模擬 Android 的 /sdcard -> /storage symlink
+			if err := os.Symlink(filepath.Join(srvRoot, "storage"), filepath.Join(srvRoot, "sdcard")); err != nil {
+				t.Fatal(err)
+			}
 
-	client, err := Dial(ctx, addr, "u", "p", 5*time.Second, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
+			addr := startMockADBServer(t, srvRoot, v2)
+			ctx := t.Context()
 
-	files := map[string]string{
-		"/root.txt":               "root",
-		"/hello/a.txt":            "alpha",
-		"/hello/b.txt":            "beta!!",
-		"/hello/.hidden":          "secret",
-		"/hello/.secret/nope.txt": "nope",
-		"/skipme/ignored.txt":     "zzz",
-	}
-	seedRemoteFiles(t, client, files)
+			feats, err := ProbeADB(ctx, addr, "", 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c1, err := Dial(ctx, addr, "", 5*time.Second, feats)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c1.Close()
+			c2, err := Dial(ctx, addr, "", 5*time.Second, feats)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c2.Close()
 
-	matched, err := client.FindFilteredFiles(ctx, "/", FilterOptions{
-		IncludeDirs: []string{"hello"},
-		ExcludeDirs: []string{"skipme"},
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(matched) != 2 {
-		t.Fatalf("got %d files, want 2: %+v", len(matched), matched)
-	}
+			// 驗證不存在的目錄會正確回報錯誤（供 skipped-dirs.txt 記錄）
+			if _, err := c1.FindFilteredFiles(ctx, "/sdcard/nonexistent", FilterOptions{}, false); err == nil {
+				t.Fatal("expected error for nonexistent directory, got nil")
+			}
 
-	outDir := t.TempDir()
-	outRoot, err := openOutputRoot(outDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer outRoot.Close()
+			matched, err := c1.FindFilteredFiles(ctx, "/sdcard", FilterOptions{
+				IncludeDirs: []string{"hello"},
+				ExcludeDirs: []string{"skipme"},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(matched) != 2 {
+				t.Fatalf("got %d files, want 2: %+v", len(matched), matched)
+			}
 
-	res := downloadBatch(ctx, []*SFTPClient{client, client}, outRoot, buildDownloadTasks(matched, "/"))
-	if len(res.failures) != 0 || res.downloadedFiles != 2 {
-		t.Fatalf("unexpected batch result: %+v", res)
-	}
+			outDir := t.TempDir()
+			outRoot, err := openOutputRoot(outDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outRoot.Close()
 
-	for _, rel := range []string{"hello/a.txt", "hello/b.txt"} {
-		got, err := os.ReadFile(filepath.Join(outDir, rel))
-		if err != nil || string(got) != files["/"+rel] {
-			t.Fatalf("%s = (%q, %v), want %q", rel, got, err, files["/"+rel])
-		}
-	}
+			res := downloadBatch(ctx, []*ADBClient{c1, c2}, outRoot, buildDownloadTasks(matched, "/sdcard"))
+			if len(res.failures) != 0 || res.downloadedFiles != 2 {
+				t.Fatalf("unexpected batch result: %+v", res)
+			}
 
-	// 第二次過濾：所有檔案大小皆相同，應全部略過 (pending=0, skipped=2)
-	pending, skipped := filterPendingTasks(outRoot, buildDownloadTasks(matched, "/"))
-	if len(pending) != 0 || skipped != 2 {
-		t.Fatalf("second run got pending=%d skipped=%d, want pending=0 skipped=2", len(pending), skipped)
-	}
+			for _, rel := range []string{"hello/a.txt", "hello/b.txt"} {
+				got, err := os.ReadFile(filepath.Join(outDir, "sdcard", rel))
+				if err != nil || string(got) != files["/storage/"+rel] {
+					t.Fatalf("%s = (%q, %v), want %q", rel, got, err, files["/storage/"+rel])
+				}
+			}
 
-	// 若本機檔案大小不符（例如下載不完整），應重新納入下載並覆蓋成完整內容
-	if err := os.WriteFile(filepath.Join(outDir, "hello/a.txt"), []byte("ab"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	pending, skipped = filterPendingTasks(outRoot, buildDownloadTasks(matched, "/"))
-	if len(pending) != 1 || skipped != 1 || pending[0].remote.Name != "a.txt" {
-		t.Fatalf("partial file run got pending=%+v skipped=%d, want 1 (a.txt) and skipped=1", pending, skipped)
-	}
-	res2 := downloadBatch(ctx, []*SFTPClient{client}, outRoot, pending)
-	if len(res2.failures) != 0 || res2.downloadedFiles != 1 {
-		t.Fatalf("re-download failed: %+v", res2)
-	}
-	if got, err := os.ReadFile(filepath.Join(outDir, "hello/a.txt")); err != nil || string(got) != "alpha" {
-		t.Fatalf("re-downloaded content = (%q, %v), want %q", got, err, "alpha")
+			// 第二次執行：檔案已存在且大小一致，應全部略過
+			pending, skipped := filterPendingTasks(outRoot, buildDownloadTasks(matched, "/sdcard"))
+			if len(pending) != 0 || skipped != 2 {
+				t.Fatalf("second run got pending=%d skipped=%d, want 0 and 2", len(pending), skipped)
+			}
+
+			// 若本機檔案大小不符，應重新下載並修正內容
+			if err := os.WriteFile(filepath.Join(outDir, "sdcard/hello/a.txt"), []byte("ab"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pending, skipped = filterPendingTasks(outRoot, buildDownloadTasks(matched, "/sdcard"))
+			if len(pending) != 1 || skipped != 1 {
+				t.Fatalf("partial run got pending=%d skipped=%d, want 1 and 1", len(pending), skipped)
+			}
+			if res2 := downloadBatch(ctx, []*ADBClient{c1}, outRoot, pending); len(res2.failures) != 0 || res2.downloadedFiles != 1 {
+				t.Fatalf("re-download failed: %+v", res2)
+			}
+			if got, err := os.ReadFile(filepath.Join(outDir, "sdcard/hello/a.txt")); err != nil || string(got) != "alpha" {
+				t.Fatalf("re-downloaded = (%q, %v), want %q", got, err, "alpha")
+			}
+		})
 	}
 }
 
@@ -235,31 +383,36 @@ func TestLoadAndResolveDirList(t *testing.T) {
 		t.Fatalf("got %#v, want %#v", entries, wantEntries)
 	}
 
-	addr := startMockSFTPServer(t, "u", "p")
+	srvRoot := t.TempDir()
+	for _, d := range []string{
+		"sdcard/download/1001-[Artist] Title",
+		"sdcard/download/2002-Hello [Sub]",
+		"sdcard/download/4004-Other",
+		"sdcard/download/.2002-hidden",
+	} {
+		if err := os.MkdirAll(filepath.Join(srvRoot, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLocalFiles(t, srvRoot, map[string]string{"/sdcard/download/2002-file.txt": "x"})
+
+	addr := startMockADBServer(t, srvRoot, true)
 	ctx := t.Context()
-	client, err := Dial(ctx, addr, "u", "p", 5*time.Second, nil)
+	feats, err := ProbeADB(ctx, addr, "192.168.1.2:40000", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := Dial(ctx, addr, "192.168.1.2:40000", 5*time.Second, feats)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
-	for _, d := range []string{
-		"/download/1001-[Artist] Title",
-		"/download/2002-Hello [Sub]",
-		"/download/4004-Other",
-		"/download/.2002-hidden",
-	} {
-		if err := client.MkdirAll(d); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seedRemoteFiles(t, client, map[string]string{"/download/2002-file.txt": "x"})
-
-	got, warnings, err := client.resolveTargetDirs(ctx, "/download", entries)
+	got, warnings, err := client.resolveTargetDirs(ctx, "/sdcard/download", entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantDirs := []string{"/download/1001-[Artist] Title", "/download/2002-Hello [Sub]", "/extra/3003-abs"}
+	wantDirs := []string{"/sdcard/download/1001-[Artist] Title", "/sdcard/download/2002-Hello [Sub]", "/extra/3003-abs"}
 	if !slices.Equal(got, wantDirs) || len(warnings) != 1 {
 		t.Fatalf("got (%#v, %v), want (%#v, 1 warning)", got, warnings, wantDirs)
 	}
